@@ -535,6 +535,7 @@ def merge_retrieved_references(references):
     return final_refs
 
 
+
 def retrieve_references(
     question,
     k=MAX_REFERENCES,
@@ -542,27 +543,71 @@ def retrieve_references(
 ):
     """
     Mencari dan mengurutkan referensi fikih.
-
-    Proses:
-    1. Memeriksa kata kunci pertanyaan.
-    2. Melakukan pencarian semantik melalui ChromaDB.
-    3. Mengukur kecocokan kata kunci.
-    4. Menolak referensi yang tidak relevan.
-    5. Mengambil referensi terbaik.
     """
 
     if not question or not question.strip():
         return []
 
-    # Ambil kata kunci pertanyaan.
+    vector_db = load_vector_database()
+
+    # ==========================================
+    # KHUSUS ZAKAT FITRAH DAN PEMBAYARAN QIMAH
+    # Fatwa MUI Nomor 65 Tahun 2022
+    # ==========================================
+
+    fitrah_query = (
+        "zakat fitrah" in question.lower()
+        and any(
+            term in question.lower()
+            for term in ["qimah", "uang", "dibayar", "pembayaran"]
+        )
+    )
+
+    if fitrah_query:
+
+        fitrah_data = vector_db.get(
+            where={"source": "fatwa_zakat_fitrah.pdf"},
+            include=["documents", "metadatas"]
+        )
+
+        fitrah_documents = [
+            document
+            for document, metadata in zip(
+                fitrah_data["documents"],
+                fitrah_data["metadatas"]
+            )
+            if str(metadata.get("page")) == "6"
+        ]
+
+        if fitrah_documents:
+            full_content = "\n\n".join(fitrah_documents)
+
+            return [{
+                "title": (
+                    "Fatwa MUI Nomor 65 Tahun 2022 "
+                    "tentang Hukum Masalah-Masalah "
+                    "Terkait Zakat Fitrah"
+                ),
+                "source": "fatwa_zakat_fitrah.pdf",
+                "page": "6",
+                "printed_page": "6",
+                "content": full_content,
+                "evidence": full_content,
+                "distance": 0.0,
+                "matched_terms": extract_keywords(question),
+                "match_count": len(extract_keywords(question)),
+                "keyword_score": 100,
+                "authority_score": 100,
+            }]
+
+    # ==========================================
+    # PENCARIAN UMUM
+    # ==========================================
+
     question_keywords = extract_keywords(question)
 
-    # Pertanyaan terlalu umum atau tidak memiliki
-    # minimal dua kata kunci yang bermakna.
     if len(question_keywords) < 2:
         return []
-
-    vector_db = load_vector_database()
 
     results = vector_db.similarity_search_with_score(
         question,
