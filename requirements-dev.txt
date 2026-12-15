@@ -1,0 +1,11 @@
+﻿-r requirements.txt
+
+torch
+transformers
+datasets
+accelerate
+scikit-learn
+seqeval
+pandas
+numpy
+matplotlib
