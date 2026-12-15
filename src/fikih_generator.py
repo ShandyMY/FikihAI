@@ -1,6 +1,8 @@
 
 import os
+import traceback
 
+from datetime import datetime
 from dotenv import load_dotenv
 from google import genai
 
@@ -344,14 +346,25 @@ def ask_fikih(question):
             "references": []
         }
 
-    # Mengambil referensi dari ChromaDB
+        # Mengambil referensi dari ChromaDB
     try:
         references = retrieve_references(
             question,
             k=3
         )
 
-    except Exception:
+    except Exception as error:
+        print(
+            "\n========== ERROR RETRIEVAL FIKIHAI ==========",
+            flush=True
+        )
+        print(f"Waktu: {datetime.now()}", flush=True)
+        print(f"Pertanyaan: {question}", flush=True)
+        print(f"Jenis error: {type(error).__name__}", flush=True)
+        print(f"Detail error: {error}", flush=True)
+
+        traceback.print_exc()
+
         return {
             "question": question,
             "answer": (
@@ -360,7 +373,7 @@ def ask_fikih(question):
             ),
             "references": []
         }
-
+    
     # Menghasilkan jawaban berdasarkan referensi
     answer = generate_fikih_answer(
         question,
