@@ -1,4 +1,4 @@
-
+import hashlib
 import re
 from pathlib import Path
 
@@ -15,65 +15,55 @@ DATA_PATH = Path("data/fikih")
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 150
 
-MIN_LATIN_CHARACTERS = 80
-MIN_LATIN_RATIO = 0.65
+MIN_CHUNK_LENGTH = 50
 
 
 # ==========================================
-# IDENTITAS DOKUMEN
+# IDENTITAS DAN HASH DOKUMEN
 # ==========================================
 
-DOCUMENT_METADATA = {
-    "fatwa_zakat_fitrah.pdf": {
-        "title": (
-            "Fatwa MUI Nomor 65 Tahun 2022 "
-            "tentang Hukum Masalah-Masalah "
-            "Terkait Zakat Fitrah"
-        ),
-        "category": "Zakat",
-        "document_type": "Fatwa MUI"
-    },
+def calculate_file_hash(file_path):
+    """Menghitung SHA-256 file PDF."""
 
-    "himpunan_fatwa_mui.pdf": {
-        "title": "Intensifikasi Pelaksanaan Zakat",
-        "category": "Zakat",
-        "document_type": "Himpunan Fatwa MUI"
-    },
+    sha256 = hashlib.sha256()
 
-    "pemanfaatan_harta_zakat.pdf": {
-        "title": (
-            "Fatwa MUI Nomor 66 Tahun 2022 "
-            "tentang Pemanfaatan Harta Zakat "
-            "untuk Penanggulangan Bencana dan Dampaknya"
-        ),
-        "category": "Zakat dan Sosial",
-        "document_type": "Fatwa MUI"
-    },
+    with open(file_path, "rb") as file:
+        for block in iter(lambda: file.read(1024 * 1024), b""):
+            sha256.update(block)
 
-    "shalat_jumat.pdf": {
-        "title": (
-            "Fatwa MUI Nomor 28 Tahun 2021 "
-            "tentang Hukum Penyelenggaraan "
-            "Shalat Jum'at Secara Virtual"
-        ),
-        "category": "Ibadah",
-        "document_type": "Fatwa MUI"
-    },
+    return sha256.hexdigest()
 
-    "zakat_investasi.pdf": {
-        "title": (
-            "Fatwa MUI Nomor 4 Tahun 2003 "
-            "tentang Penggunaan Dana Zakat "
-            "untuk Istitsmar (Investasi)"
-        ),
-        "category": "Zakat dan Muamalah",
-        "document_type": "Fatwa MUI"
-    }
-}
+
+def create_document_title(text, filename):
+    """
+    Mengambil perkiraan judul dari halaman pertama.
+    Jika tidak ditemukan, gunakan nama file.
+    """
+
+    lines = [
+        re.sub(r"\s+", " ", line).strip()
+        for line in text.splitlines()
+    ]
+
+    lines = [
+        line for line in lines
+        if len(line) >= 8
+    ]
+
+    for line in lines[:20]:
+        if len(line) > 180:
+            continue
+
+        if re.fullmatch(r"[\W\d_]+", line):
+            continue
+
+        return line
+
+    return Path(filename).stem
 
 
 # ==========================================
-# MEMUAT DOKUMEN PDF
+# MEMBACA SELURUH PDF
 # ==========================================
 
 def load_fikih_documents():
@@ -91,93 +81,99 @@ def load_fikih_documents():
         )
 
     documents = []
+    seen_hashes = {}
+
+    total_pages = 0
+    skipped_duplicates = 0
+    failed_files = 0
+    empty_pages = 0
 
     print("\n========== PEMBACAAN DOKUMEN ==========")
+    print(f"Total PDF ditemukan: {len(pdf_files)}")
 
-    for pdf_file in pdf_files:
+    for index, pdf_file in enumerate(pdf_files, start=1):
 
-        print(f"\nMembaca: {pdf_file.name}")
-
-        metadata_info = DOCUMENT_METADATA.get(
-            pdf_file.name
+        print(
+            f"\n[{index}/{len(pdf_files)}] "
+            f"Membaca: {pdf_file.name}"
         )
 
-        if metadata_info is None:
-            print(
-                "Dokumen dilewati: metadata belum "
-                "dikonfigurasi."
-            )
-            continue
+        try:
+            file_hash = calculate_file_hash(pdf_file)
 
-        loader = PyPDFLoader(str(pdf_file))
-        pages = loader.load()
+            # Abaikan file dengan isi yang identik.
+            if file_hash in seen_hashes:
+                skipped_duplicates += 1
 
-        loaded_pages = 0
-        skipped_pages = 0
-
-        for page in pages:
-
-            page_number = (
-                int(page.metadata.get("page", 0)) + 1
-            )
-
-            page_text = page.page_content.strip()
-
-            # Lewati halaman yang tidak memiliki teks.
-            if not page_text:
-                skipped_pages += 1
+                print(
+                    "DILEWATI: Duplikat dari "
+                    f"{seen_hashes[file_hash]}"
+                )
                 continue
 
-            # Nomor halaman cetak hanya diberikan
-            # jika sudah diketahui dari dokumen.
-            printed_page = None
+            seen_hashes[file_hash] = pdf_file.name
 
-            if pdf_file.name == "himpunan_fatwa_mui.pdf":
-                printed_page = page_number + 160
+            loader = PyPDFLoader(str(pdf_file))
+            pages = loader.load()
 
-            page.metadata.update({
-                "source": pdf_file.name,
-                "title": metadata_info["title"],
-                "category": metadata_info["category"],
-                "document_type": metadata_info["document_type"],
-                "page": page_number,
-                "printed_page": printed_page
-            })
+            if not pages:
+                print("PERINGATAN: Tidak ada halaman terbaca.")
+                failed_files += 1
+                continue
 
-            documents.append(page)
-            loaded_pages += 1
+            title = create_document_title(
+                pages[0].page_content,
+                pdf_file.name
+            )
 
-        print(f"Halaman berhasil dibaca: {loaded_pages}")
-        print(f"Halaman dilewati: {skipped_pages}")
+            loaded_pages = 0
+
+            for page in pages:
+
+                page_text = page.page_content.strip()
+
+                if not page_text:
+                    empty_pages += 1
+                    continue
+
+                page_number = (
+                    int(page.metadata.get("page", 0)) + 1
+                )
+
+                page.metadata.update({
+                    "source": pdf_file.name,
+                    "source_hash": file_hash,
+                    "title": title,
+                    "category": "Umum",
+                    "document_type": "Dokumen MUI",
+                    "page": page_number,
+                    "printed_page": None
+                })
+
+                documents.append(page)
+                loaded_pages += 1
+
+            total_pages += loaded_pages
+
+            print(f"Judul: {title[:100]}")
+            print(f"Halaman terbaca: {loaded_pages}")
+
+        except Exception as error:
+            failed_files += 1
+
+            print(
+                f"ERROR membaca {pdf_file.name}: {error}"
+            )
+
+    print("\n========== RINGKASAN PEMBACAAN ==========")
+    print(f"PDF ditemukan       : {len(pdf_files)}")
+    print(f"PDF unik diproses   : {len(seen_hashes)}")
+    print(f"PDF duplikat dilewati: {skipped_duplicates}")
+    print(f"Halaman terbaca     : {total_pages}")
+    print(f"Halaman kosong      : {empty_pages}")
+    print(f"File gagal diproses : {failed_files}")
 
     return documents
-
-
-# ==========================================
-# FILTER TEKS
-# ==========================================
-
-def is_readable_indonesian(text):
-
-    latin_count = len(
-        re.findall(r"[A-Za-zÀ-ÿ]", text)
-    )
-
-    arabic_count = len(
-        re.findall(r"[\u0600-\u06FF]", text)
-    )
-
-    total_letters = latin_count + arabic_count
-
-    if latin_count < MIN_LATIN_CHARACTERS:
-        return False
-
-    if total_letters == 0:
-        return False
-
-    latin_ratio = latin_count / total_letters
-
-    return latin_ratio >= MIN_LATIN_RATIO
 
 
 # ==========================================
@@ -203,15 +199,15 @@ def split_documents(documents):
     readable_chunks = [
         chunk
         for chunk in all_chunks
-        if is_readable_indonesian(chunk.page_content)
+        if len(chunk.page_content.strip()) >= MIN_CHUNK_LENGTH
     ]
 
     discarded = len(all_chunks) - len(readable_chunks)
 
-    print("\n========== PENYARINGAN TEKS ==========")
-    print(f"Total chunk awal: {len(all_chunks)}")
-    print(f"Chunk dipertahankan: {len(readable_chunks)}")
-    print(f"Chunk diabaikan: {discarded}")
+    print("\n========== PEMBAGIAN CHUNK ==========")
+    print(f"Total chunk awal    : {len(all_chunks)}")
+    print(f"Chunk dipertahankan : {len(readable_chunks)}")
+    print(f"Chunk diabaikan     : {discarded}")
 
     return readable_chunks
 
@@ -227,11 +223,10 @@ def process_fikih_documents():
     chunks = split_documents(documents)
 
     print("\n========== HASIL PEMROSESAN ==========")
-    print(f"Jumlah halaman terbaca: {len(documents)}")
-    print(f"Jumlah chunks akhir: {len(chunks)}")
+    print(f"Jumlah halaman: {len(documents)}")
+    print(f"Jumlah chunks : {len(chunks)}")
 
     if chunks:
-
         print("\nContoh teks:")
         print(chunks[0].page_content[:500])
 

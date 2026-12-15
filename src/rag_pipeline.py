@@ -10,8 +10,8 @@ from langchain_huggingface import HuggingFaceEmbeddings
 # 1. KONFIGURASI
 # ==========================================
 
-VECTOR_DB_PATH = "./vector_db_expanded"
-COLLECTION_NAME = "fikih_mui_expanded"
+VECTOR_DB_PATH = "./vector_db_264"
+COLLECTION_NAME = "fikih_mui_264"
 
 EMBEDDING_MODEL = (
     "sentence-transformers/"
@@ -45,13 +45,17 @@ STOPWORDS = {
 # secara eksplisit dalam dokumen sumber.
 
 TOPIC_ANCHORS = {
+    "zakat",
+    "fitrah",
+    "meningitis",
+    "vaksin",
     "tahajud",
     "saham",
     "trading",
     "forex",
     "kripto",
     "crypto",
-    "cryptocurrency",
+    "cryptocurrency"
 }
 
 # ==========================================
@@ -102,7 +106,7 @@ def extract_keywords(text):
     """Mengambil kata penting dari pertanyaan."""
 
     words = re.findall(
-        r"[a-zA-ZÀ-ÿ0-9]+",
+        r"[a-zA-Z0-9]+",
         text.lower()
     )
 
@@ -292,7 +296,7 @@ def extract_evidence(content, matched_terms):
     # --------------------------------------------------
 
     sentences = re.split(
-        r"(?<!\d)[.!?][\"”’']?\s+",
+        r"(?<!\d)[.!?][\"â€â€™']?\s+",
         text
     )
 
@@ -413,11 +417,12 @@ def has_topic_match(question, title, content):
     return True
 
 
+
 def merge_retrieved_references(references):
     """
-    Menggabungkan chunk dari dokumen dan halaman yang sama,
-    kemudian menggabungkan halaman berurutan dari dokumen
-    yang sama.
+    Menggabungkan chunk pada halaman yang sama,
+    kemudian menggabungkan halaman berurutan dari
+    dokumen PDF yang sama.
     """
 
     grouped = {}
@@ -427,11 +432,21 @@ def merge_retrieved_references(references):
         key = (ref["source"], ref["page"])
 
         if key not in grouped:
-            grouped[key] = ref.copy()
-            grouped[key]["evidence"] = ref["evidence"]
-            grouped[key]["matched_terms"] = list(
+            current = ref.copy()
+            current["evidence"] = ref["evidence"]
+            current["matched_terms"] = list(
                 ref["matched_terms"]
             )
+
+            try:
+                current["_first_page"] = int(ref["page"])
+                current["_last_page"] = int(ref["page"])
+            except (TypeError, ValueError):
+                current["_first_page"] = None
+                current["_last_page"] = None
+
+            grouped[key] = current
+
         else:
             current = grouped[key]
 
@@ -460,15 +475,17 @@ def merge_retrieved_references(references):
 
     merged = list(grouped.values())
 
-    # 2. Urutkan berdasarkan dokumen dan halaman.
+    # 2. Urutkan berdasarkan sumber dan nomor halaman.
     merged.sort(
         key=lambda item: (
             item["source"],
-            item["page"]
+            item["_first_page"]
+            if item["_first_page"] is not None
+            else float("inf")
         )
     )
 
-    # 3. Gabungkan halaman berurutan dari dokumen sama.
+    # 3. Gabungkan halaman berurutan.
     final_refs = []
 
     for ref in merged:
@@ -483,17 +500,20 @@ def merge_retrieved_references(references):
             previous["source"] == ref["source"]
         )
 
-        try:
-            adjacent_page = (
-                int(ref["page"]) == int(previous["page"]) + 1
-            )
-        except (TypeError, ValueError):
-            adjacent_page = False
+        adjacent_page = (
+            previous["_last_page"] is not None
+            and ref["_first_page"] is not None
+            and ref["_first_page"]
+            == previous["_last_page"] + 1
+        )
 
         if same_source and adjacent_page:
 
+            previous["_last_page"] = ref["_last_page"]
+
             previous["page"] = (
-                f"{previous['page']}-{ref['page']}"
+                f"{previous['_first_page']}-"
+                f"{previous['_last_page']}"
             )
 
             previous["evidence"] += (
@@ -523,7 +543,7 @@ def merge_retrieved_references(references):
         else:
             final_refs.append(ref.copy())
 
-    # 4. Kembalikan urutan berdasarkan relevansi.
+    # 4. Urutkan berdasarkan relevansi.
     final_refs.sort(
         key=lambda item: (
             -item["keyword_score"],
@@ -532,8 +552,12 @@ def merge_retrieved_references(references):
         )
     )
 
-    return final_refs
+    # 5. Hapus metadata internal.
+    for ref in final_refs:
+        ref.pop("_first_page", None)
+        ref.pop("_last_page", None)
 
+    return final_refs
 
 
 def retrieve_references(
@@ -542,7 +566,11 @@ def retrieve_references(
     candidate_k=CANDIDATE_K
 ):
     """
-    Mencari dan mengurutkan referensi fikih.
+    Mengambil referensi fikih dengan pendekatan hybrid:
+    semantic similarity, keyword matching, dan authority score.
+
+    Referensi yang tidak memiliki kecocokan topik atau kata kunci
+    yang memadai tidak akan diteruskan ke generator.
     """
 
     if not question or not question.strip():
@@ -550,183 +578,66 @@ def retrieve_references(
 
     vector_db = load_vector_database()
 
-    # ==========================================
-    # KHUSUS ZAKAT FITRAH DAN PEMBAYARAN QIMAH
-    # Fatwa MUI Nomor 65 Tahun 2022
-    # ==========================================
-
-    fitrah_query = (
-        "zakat fitrah" in question.lower()
-        and any(
-            term in question.lower()
-            for term in ["qimah", "uang", "dibayar", "pembayaran"]
-        )
+    # 1. Ambil kandidat berdasarkan pencarian semantik.
+    results = vector_db.similarity_search_with_score(
+        question.strip(),
+        k=candidate_k
     )
 
-    if fitrah_query:
-
-        fitrah_data = vector_db.get(
-            where={"source": "fatwa_zakat_fitrah.pdf"},
-            include=["documents", "metadatas"]
-        )
-
-        fitrah_documents = [
-            document
-            for document, metadata in zip(
-                fitrah_data["documents"],
-                fitrah_data["metadatas"]
-            )
-            if str(metadata.get("page")) == "6"
-        ]
-
-        if fitrah_documents:
-            full_content = "\n\n".join(fitrah_documents)
-
-            return [{
-                "title": (
-                    "Fatwa MUI Nomor 65 Tahun 2022 "
-                    "tentang Hukum Masalah-Masalah "
-                    "Terkait Zakat Fitrah"
-                ),
-                "source": "fatwa_zakat_fitrah.pdf",
-                "page": "6",
-                "printed_page": "6",
-                "content": full_content,
-                "evidence": full_content,
-                "distance": 0.0,
-                "matched_terms": extract_keywords(question),
-                "match_count": len(extract_keywords(question)),
-                "keyword_score": 100,
-                "authority_score": 100,
-            }]
-
-    # ==========================================
-    # PENCARIAN UMUM
-    # ==========================================
+    if not results:
+        return []
 
     question_keywords = extract_keywords(question)
 
-    if len(question_keywords) < 2:
-        return []
-
-    results = vector_db.similarity_search_with_score(
-        question,
-        k=candidate_k
+    # Minimal kecocokan kata kunci.
+    minimum_matches = (
+        1 if len(question_keywords) <= 3
+        else 2
     )
 
     candidates = []
 
+    # 2. Evaluasi relevansi setiap kandidat.
+    for document, distance in results:
+        metadata = document.metadata or {}
+        content = document.page_content or ""
 
-    # Khusus pertanyaan investasi zakat:
-    # ambil seluruh chunk halaman keputusan Fatwa MUI
-    # Nomor 4 Tahun 2003 agar syarat a-g tidak terlewat.
+        if not content.strip():
+            continue
 
-    investment_query = any(
-        term in question.lower()
-        for term in [
-            "investasi",
-            "diinvestasikan",
-            "istitsmar",
-            "investasikan"
-        ]
-    )
-
-    if investment_query:
-        decision_data = vector_db.get(
-            where={
-                "source": "zakat_investasi.pdf"
-            },
-            include=["documents", "metadatas"]
+        title = metadata.get(
+            "title",
+            "Dokumen Fatwa MUI"
         )
 
-        for content, metadata in zip(
-            decision_data["documents"],
-            decision_data["metadatas"]
-        ):
-
-            if metadata.get("page") not in [5, 6]:
-                continue
-
-            match_count, matched_terms, keyword_score = (
-                calculate_keyword_match(
-                    question,
-                    content
-                )
-            )
-
-            evidence = extract_evidence(
-                content,
-                matched_terms
-            )
-
-            candidates.append({
-                "title": metadata.get(
-                    "title", "Tidak diketahui"
-                ),
-                "source": metadata.get(
-                    "source", "Tidak diketahui"
-                ),
-                "page": metadata.get("page"),
-                "printed_page": metadata.get(
-                    "printed_page"
-                ),
-                "content": content,
-                "evidence": evidence,
-                "distance": 999.0,
-                "matched_terms": matched_terms,
-                "match_count": match_count,
-                "keyword_score": keyword_score,
-                "authority_score": calculate_authority_score(
-                    content
-                )
-            })
-
-
-    for document, distance in results:
-
-        metadata = document.metadata
-
-    
-    for document, distance in results:
-
-        metadata = document.metadata
-
-        # Periksa kesesuaian topik khusus.
-        if not has_topic_match(
-            question,
-            metadata.get("title", ""),
-            document.page_content
-        ):
+        # Pengunci topik khusus.
+        if not has_topic_match(question, title, content):
             continue
 
         match_count, matched_terms, keyword_score = (
-            calculate_keyword_match(
-                question,
-                document.page_content
-            )
+            calculate_keyword_match(question, content)
         )
 
+        # Abaikan dokumen yang tidak memiliki kecocokan kata.
+        if match_count < minimum_matches:
+            continue
+
         evidence = extract_evidence(
-            document.page_content,
+            content,
             matched_terms
         )
 
-        authority_score = calculate_authority_score(
-            document.page_content
-        )
+        if not evidence:
+            evidence = content[:4000]
+
+        authority_score = calculate_authority_score(content)
 
         candidates.append({
-            "title": metadata.get(
-                "title", "Tidak diketahui"
-            ),
-            "source": metadata.get(
-                "source", "Tidak diketahui"
-            ),
+            "title": title,
+            "source": metadata.get("source", "Tidak diketahui"),
             "page": metadata.get("page"),
-            "printed_page": metadata.get(
-                "printed_page"
-            ),
-            "content": document.page_content,
+            "printed_page": metadata.get("printed_page"),
+            "content": content,
             "evidence": evidence,
             "distance": float(distance),
             "matched_terms": matched_terms,
@@ -735,333 +646,38 @@ def retrieve_references(
             "authority_score": authority_score
         })
 
-    # Urutkan berdasarkan skor kata kunci,
-# kemudian berdasarkan jarak semantik.
-
-    candidates.sort(
-    key=lambda item: (
-        -item["keyword_score"],
-        -item["authority_score"],
-        item["distance"]
-    )
-)
-
-    
-    # Khusus pertanyaan investasi zakat:
-    # pertahankan seluruh chunk halaman 5 dan 6
-    # tanpa melewati penyaringan kata kunci umum.
-
-    if investment_query:
-
-        investment_candidates = [
-            item for item in candidates
-            if (
-                item["source"] == "zakat_investasi.pdf"
-                and item["page"] in [5, 6]
-            )
-        ]
-
-        
-        
-        if investment_candidates:
-
-            # Ambil chunk halaman 5 yang memuat syarat a-e.
-            page_5 = next(
-                (
-                    item for item in investment_candidates
-                    if (
-                        item["page"] == 5
-                        and "b. Diinvestasikan" in item["content"]
-                        and "e. Izin investasi" in item["content"]
-                    )
-                ),
-                None
-            )
-
-            # Ambil chunk halaman 6 yang memuat syarat f-g.
-            page_6 = next(
-                (
-                    item for item in investment_candidates
-                    if (
-                        item["page"] == 6
-                        and "f. Tidak ada fakir miskin" in item["content"]
-                        and "g. Pembagian zakat" in item["content"]
-                    )
-                ),
-                None
-            )
-
-            if page_5 and page_6:
-
-                evidence = (
-                    page_5["content"]
-                    + "\n"
-                    + page_6["content"]
-                )
-
-                # Hapus teks Arab yang gagal diekstrak.
-                evidence = re.sub(
-                    r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]",
-                    " ",
-                    evidence
-                )
-
-                # Hapus karakter font privat PDF.
-                evidence = re.sub(
-                    r"[\uE000-\uF8FF]",
-                    " ",
-                    evidence
-                )
-
-                # Hilangkan header dan footer yang tidak diperlukan.
-                evidence = re.sub(
-                    r"HIMPUNAN FATWA MAJELIS ULAMA INDONESIA|BIDANG IBADAH",
-                    " ",
-                    evidence,
-                    flags=re.IGNORECASE
-                )
-
-                evidence = re.sub(
-                    r"\s+",
-                    " ",
-                    evidence
-                ).strip()
-
-                result = dict(page_5)
-                result["page"] = "5-6"
-                result["evidence"] = evidence
-                result["distance"] = min(
-                    page_5["distance"],
-                    page_6["distance"]
-                )
-                result["matched_terms"] = sorted(
-                    set(page_5["matched_terms"])
-                    | set(page_6["matched_terms"])
-                )
-
-                return [result]
-
-
-            
-    # --------------------------------------------------
-    # KHUSUS: FATWA MUI NO. 66 TAHUN 2022
-    # Pemanfaatan zakat untuk penanggulangan bencana.
-    # Ambil seluruh chunk halaman 10 agar ketentuan
-    # hukum nomor 1, 2, dan 3 tidak terpotong.
-    # --------------------------------------------------
-
-    disaster_query = (
-        "bencana" in question.lower()
-        and (
-            "zakat" in question.lower()
-            or "harta" in question.lower()
-        )
-    )
-
-    if disaster_query:
-
-        disaster_data = vector_db.get(
-            where={
-                "source": "pemanfaatan_harta_zakat.pdf"
-            },
-            include=["documents", "metadatas"]
-        )
-
-        disaster_chunks = [
-            (content, metadata)
-            for content, metadata in zip(
-                disaster_data["documents"],
-                disaster_data["metadatas"]
-            )
-            if metadata.get("page") == 10
-        ]
-
-        # Urutkan chunk berdasarkan isi ketentuan fatwa.
-        def disaster_chunk_order(item):
-
-            content = item[0].lower()
-
-            if "memutuskan" in content:
-                return 1
-
-            if "2. harta zakat boleh" in content:
-                return 2
-
-            if "3. pemanfaatan harta zakat" in content:
-                return 3
-
-            if "b. pendistribusian untuk kepentingan" in content:
-                return 4
-
-            return 99
-
-        disaster_chunks.sort(
-            key=disaster_chunk_order
-        )
-
-        if disaster_chunks:
-
-            combined_evidence = "\n".join(
-                content.strip()
-                for content, metadata in disaster_chunks
-            )
-
-            first_metadata = disaster_chunks[0][1]
-
-            match_count, matched_terms, keyword_score = (
-                calculate_keyword_match(
-                    question,
-                    combined_evidence
-                )
-            )
-
-            result = {
-                "title": first_metadata.get(
-                    "title",
-                    "Fatwa MUI Nomor 66 Tahun 2022"
-                ),
-                "source": "pemanfaatan_harta_zakat.pdf",
-                "page": 10,
-                "printed_page": first_metadata.get(
-                    "printed_page"
-                ),
-                "content": combined_evidence,
-                "evidence": combined_evidence,
-                "distance": min(
-                    (
-                        item["distance"]
-                        for item in candidates
-                        if (
-                            item["source"]
-                            == "pemanfaatan_harta_zakat.pdf"
-                            and item["page"] == 10
-                        )
-                    ),
-                    default=999.0
-                ),
-                "matched_terms": matched_terms,
-                "match_count": match_count,
-                "keyword_score": keyword_score,
-                "authority_score": calculate_authority_score(
-                    combined_evidence
-                )
-            }
-
-            return [result]
-
-    # Minimal dua kata yang cocok harus ditemukan.
-    MIN_KEYWORD_MATCHES = 2
-
-    strong_candidates = [
-        item for item in candidates
-        if item["match_count"] >= MIN_KEYWORD_MATCHES
-    ]
-
-    if not strong_candidates:
+    if not candidates:
         return []
 
-    # Ambil skor kandidat terbaik.
-    best_score = strong_candidates[0]["keyword_score"]
-
-    # Kandidat harus memiliki minimal 80%
-    # dari skor kandidat terbaik.
-    RELATIVE_SCORE_THRESHOLD = 0.80
-
-    minimum_score = (
-        best_score * RELATIVE_SCORE_THRESHOLD
-    )
-
-    
-    filtered_candidates = [
-        item
-        for item in strong_candidates
-        if item["keyword_score"] >= minimum_score
-    ]
-
-    
-    
-    # Prioritaskan bagian keputusan hukum fatwa.
-    # Jika tersedia, bagian pembukaan dan rekomendasi
-    # tidak perlu ikut menjadi referensi utama.
-
-    operative_candidates = [
-        item
-        for item in filtered_candidates
-        if re.search(
-            r"\bMEMUTUSKAN\b",
-            item.get("content", ""),
-            flags=re.IGNORECASE
-        )
-    ]
-
-    if operative_candidates:
-        filtered_candidates = operative_candidates
-
-    # Penanganan khusus Fatwa MUI No. 65 Tahun 2022.
-    # Ketentuan pembayaran zakat fitrah terdapat pada
-    # halaman PDF 6.
-
-    
-    # Penanganan khusus Fatwa MUI No. 65 Tahun 2022.
-    # Ambil seluruh chunk halaman 6.
-
-    fitrah_query = (
-        "zakat fitrah" in question.lower()
-        and any(
-            term in question.lower()
-            for term in ["qimah", "uang", "dibayar", "pembayaran"]
+    # 3. Ranking hybrid.
+    # Kata kunci dan otoritas menjadi prioritas,
+    # sementara semantic distance menjadi pembeda berikutnya.
+    candidates.sort(
+        key=lambda item: (
+            -item["keyword_score"],
+            -item["authority_score"],
+            item["distance"]
         )
     )
 
-    if fitrah_query:
+    # 4. Batasi kandidat sebelum penggabungan halaman.
+    candidates = candidates[:candidate_k]
 
-        fitrah_data = vector_db.get(
-            where={
-                "source": "fatwa_zakat_fitrah.pdf"
-            },
-            include=["documents", "metadatas"]
-        )
-
-        fitrah_documents = []
-
-        for document, metadata in zip(
-            fitrah_data["documents"],
-            fitrah_data["metadatas"]
-        ):
-            if str(metadata.get("page")) == "6":
-                fitrah_documents.append(document)
-
-        if fitrah_documents:
-
-            full_content = "\n\n".join(fitrah_documents)
-
-            fitrah_reference = {
-                "title": (
-                    "Fatwa MUI Nomor 65 Tahun 2022 "
-                    "tentang Hukum Masalah-Masalah "
-                    "Terkait Zakat Fitrah"
-                ),
-                "source": "fatwa_zakat_fitrah.pdf",
-                "page": "6",
-                "printed_page": "6",
-                "content": full_content,
-                "evidence": full_content,
-                "distance": 0.0,
-                "matched_terms": extract_keywords(question),
-                "match_count": len(extract_keywords(question)),
-                "keyword_score": 100,
-                "authority_score": 100,
-            }
-
-            return [fitrah_reference]
-
-    # Gabungkan referensi setelah seluruh proses filter.
+    # 5. Gabungkan chunk dari halaman berdekatan.
     merged_candidates = merge_retrieved_references(
-        filtered_candidates
+        candidates
+    )
+
+    # 6. Pertahankan urutan ranking hybrid.
+    merged_candidates.sort(
+        key=lambda item: (
+            -item["keyword_score"],
+            -item["authority_score"],
+            item["distance"]
+        )
     )
 
     return merged_candidates[:k]
-
 
 
 # ==========================================
@@ -1151,3 +767,4 @@ if __name__ == "__main__":
 
     print("\n========== KONTEKS UNTUK GEMINI ==========")
     print(build_context(references))
+
